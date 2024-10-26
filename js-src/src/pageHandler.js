@@ -50,7 +50,8 @@
       console.log('WebSocket connection opened.');
 
       // Example: Subscribe to sensor1 and sensor2 after connection
-      const subscribeMessage = JSON.stringify({ subscribe: ['sensor1', 'sensor2'] });
+      // const subscribeMessage = JSON.stringify({ subscribe: ['sensor1', 'sensor2'] });
+      const subscribeMessage = JSON.stringify({ subscribe: ['*'] });
       socket.send(subscribeMessage);
     };
 
@@ -655,6 +656,6 @@
       }
     }, reloadCheckInterval);
 
-    requestAllValues();
+    // requestAllValues();
   }
 })();

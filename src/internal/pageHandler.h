@@ -118,6 +118,9 @@ namespace stevesch
     // if running asynchronously, recevied events are processed immediately and the queue is not used.
     void processReceivedQueue();
 
+    void handleWebSocketConnect(AsyncWebSocketClient *client);
+    // void handleWebSocketDisconnect(AsyncWebSocketClient *client);
+
     // the following can queue up kv pairs for "receive":
     void handleIncomingValue(const String& key, const String& value);
 

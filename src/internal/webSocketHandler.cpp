@@ -136,10 +136,12 @@ void WebSocketHandler::onEvent(AsyncWebSocket *server, AsyncWebSocketClient *cli
   if (type == WS_EVT_CONNECT)
   {
     Serial.printf("Client %u connected\n", client->id());
+    handleWebSocketConnect(client);
   }
   else if (type == WS_EVT_DISCONNECT)
   {
     Serial.printf("Client %u disconnected\n", client->id());
+    handleWebSocketDisconnect(client);
     clients.erase(client->id());
   }
   else if (type == WS_EVT_DATA)

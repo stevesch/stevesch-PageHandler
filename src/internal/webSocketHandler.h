@@ -5,6 +5,7 @@
 #include <map>
 #include <set>
 
+typedef std::function<void(AsyncWebSocketClient *client)> ClientOp;
 typedef std::function<void(const String &, const String &)> KeyValueOp;
 
 class WebSocketHandler
@@ -18,6 +19,11 @@ public:
   void sendVarBlock(const char* block);
   void clearWebSocket();
 
+  // connect/disconnect events
+  ClientOp handleWebSocketConnect = [](AsyncWebSocketClient *) {};
+  ClientOp handleWebSocketDisconnect = [](AsyncWebSocketClient *) {};
+
+  // message event
   KeyValueOp handleIncomingValue = [](const String&, const String&) {};
 
 private:

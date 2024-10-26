@@ -70,6 +70,9 @@ namespace stevesch
     // an array of registered variable names:
     registerProcessor("REFL_LIST", std::bind(&PageHandler::processReflectionList, this, _1));
 
+    mSocketHandler.handleWebSocketConnect = std::bind(&PageHandler::handleWebSocketConnect, this, _1);
+    // mSocketHandler.handleWebSocketDisconnect = std::bind(&PageHandler::handleWebSocketDisconnect, this, _1);
+
     // hook for client connection starting:
     // mEvents.onConnect(std::bind(&PageHandler::handleConnectClient, this, _1));
     mSocketHandler.handleIncomingValue = std::bind(&PageHandler::handleIncomingValue, this, _1, _2);
@@ -696,6 +699,16 @@ namespace stevesch
       // Serial.printf("Unregistered reflect: %s=%s\n", name.c_str(), value.c_str());
       queueNamedValue(name.c_str(), value.c_str());
     }
+  }
+
+  void PageHandler::handleWebSocketConnect(AsyncWebSocketClient *client) {
+    // we're being lazy and sending everything to all clients when any client connects:
+    xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
+    _flushSendQueue();
+    String msgBlock;
+    bundleAllServerValues(msgBlock);
+    mSendQueue = msgBlock;
+    xSemaphoreGive(sSendQueueKey);
   }
 
   void PageHandler::handleIncomingValue(const String& key, const String& value) {
