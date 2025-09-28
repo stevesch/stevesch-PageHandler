@@ -14,10 +14,15 @@ public:
   WebSocketHandler();
   ~WebSocketHandler();
 
+  bool isReady() const { return mWebSocket != nullptr; }
+  bool hasClients() const { return !clients.empty(); }
+  AsyncWebSocket* ws() const { return mWebSocket; }
+
   void allocateWebSocket(AsyncWebServer *server);
   // void sendSensorUpdates();
   void sendVarBlock(const char* block);
   void clearWebSocket();
+  void closeAll(); // close all clients, keep handler instance
 
   // connect/disconnect events
   ClientOp handleWebSocketConnect = [](AsyncWebSocketClient *) {};

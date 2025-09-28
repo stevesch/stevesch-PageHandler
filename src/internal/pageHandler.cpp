@@ -119,6 +119,7 @@ namespace stevesch
 
     // root get redirected to index file:
     server.on("/", HTTP_GET, std::bind(&PageHandler::handleIndex, this, _1));
+    server.on("/", HTTP_HEAD, std::bind(&PageHandler::handleIndex, this, _1));
 
     // server.on("/style.css", HTTP_GET, std::bind(&PageHandler::handleCss, this, _1));
     // server.on("/pageHandler.js", HTTP_GET, std::bind(&PageHandler::handleJs, this, _1));
@@ -130,7 +131,9 @@ namespace stevesch
 
   void PageHandler::disconnect(AsyncWebServer &server)
   {
-    mSocketHandler.clearWebSocket();
+    // mSocketHandler.clearWebSocket();
+    // Do not delete the handler; just close all clients and reset state.
+    mSocketHandler.closeAll();
   }
 
   void PageHandler::processReceivedQueue()
@@ -546,16 +549,14 @@ namespace stevesch
   //   Serial.printf("Client connected, lastId: %u\n", client->lastId());
   // }
 
-  // void handlePageNotFound(AsyncWebServerRequest* request);
-  void PageHandler::handlePageNotFound(AsyncWebServerRequest *request)
-  {
+  void PageHandler::handlePageNotFound(AsyncWebServerRequest *request) {
     Serial.printf("### Request not found.  url: %s\n", request->url().c_str());
-    // size_t args = request->args();
-    // Serial.printf("# args: %d\n", request->args());
-    // for (size_t i = 0; i < args; ++i) {
-    //   Serial.printf("# [%d]: %s\n", i, request->arg(i).c_str());
-    // }
-    request->redirect("/");
+    const String url = request->url();
+    if (url == "/" || url.indexOf('.') == -1) {  // no extension: likely an app route
+      handleIndex(request);
+    } else {
+      request->send(404, "text/plain", "Not found");
+    }
   }
 
   String PageHandler::processField(const String &var)
@@ -639,12 +640,22 @@ namespace stevesch
     const size_t origQueueLength = mSendQueue.length();
     if (origQueueLength > 0)
     {
-      constexpr size_t kMaxSendQueueChars = 1024;
+      constexpr size_t kMaxSendQueueChars = 512;
+      constexpr size_t kDiscardQueueLimit = 1024;
       constexpr size_t overhead = 2; // for , and potential ;
       const size_t finalLength = origQueueLength + lenNameEncoded + lenValueEncoded + overhead;
       if (finalLength > kMaxSendQueueChars)
       {
-        _flushSendQueue();
+        const unsigned int remain = _flushSendQueue();
+        if (remain != 0) {
+          if (remain >= kDiscardQueueLimit) {
+            Serial.printf("### Discarding queue, length: %d\n", remain);
+            _discardSendQueue();
+          } else {
+            // still too big, but not too big to discard:
+            mSendQueue += ';';
+          }
+        }
       }
       else
       {
@@ -656,24 +667,39 @@ namespace stevesch
     xSemaphoreGive(sSendQueueKey);
   }
 
-  void PageHandler::_flushSendQueue()
+  void PageHandler::_discardSendQueue() {
+    mSendQueue.clear();
+  }
+
+  unsigned int PageHandler::_flushSendQueue()
   {
     if (mSendQueue.length() > 0) {
       // if not connected, we don't even try to actually send:
-      if (WiFi.isConnected())
-      {
-        // mEvents.send(mSendQueue.c_str(), "_M_", millis());
-        mSocketHandler.sendVarBlock(mSendQueue.c_str());
+      if (WiFi.isConnected() && mSocketHandler.hasClients()) {
+        const unsigned long now = millis();
+        const unsigned long kMinGapMs = 30;   // ~33 fps max
+        const int delta = now - mLastFlushMs;
+        if ((delta >= kMinGapMs) && mSocketHandler.isReady())
+        {
+          // mEvents.send(mSendQueue.c_str(), "_M_", millis());
+          mSocketHandler.sendVarBlock(mSendQueue.c_str());
+          mSendQueue.clear();
+          mLastFlushMs = now;
+        }
+      } else {
+        mSendQueue.clear();
       }
-      mSendQueue.clear();
     }
+    return mSendQueue.length();
   }
 
-  void PageHandler::flushSendQueue()
+  unsigned int PageHandler::flushSendQueue()
   {
+    unsigned int remain = 0;
     xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
-    _flushSendQueue();
+    remain = _flushSendQueue();
     xSemaphoreGive(sSendQueueKey);
+    return remain;
   }
 
   void PageHandler::receive(const String &name, const String &value)

@@ -18,11 +18,15 @@
   const varSource = new EventTarget();
 
   let quietIntervals = 0;
+  window.varsBytes = 0;
+  window.varsCount = 0;
 
   // msgBlock is semicolon-separated strings of var/value messages.
   // Each strKv is a comma-separated pair of base64-encoded strings,
   // with the [0] being the variable name, and [1] being the new variable value.
   function processVarsMessage(msgBlock) {
+    window.varsCount += 1;
+    window.varsBytes += (msgBlock && msgBlock.length) || 0;
     const strKvPairs = msgBlock.split(';');
     strKvPairs.forEach((strKv) => {
       const kv = strKv.split(',');
@@ -57,6 +61,7 @@
 
     socket.onmessage = (event) => {
       // console.log('Received message:', event.data);
+      quietIntervals = 0;
       processVarsMessage(event.data);
     };
 

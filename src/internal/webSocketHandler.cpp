@@ -1,4 +1,5 @@
 #include <ArduinoJson.h>
+#include <vector>
 
 #include "./webSocketHandler.h"
 
@@ -10,7 +11,11 @@ WebSocketHandler::WebSocketHandler() : mWebSocket(0)
 
 WebSocketHandler::~WebSocketHandler()
 {
-  clearWebSocket();
+  if (mWebSocket) {
+    mWebSocket->closeAll();
+    delete mWebSocket;
+    mWebSocket = 0;
+  }
 }
 
 // Allocate the WebSocket and attach the event handler
@@ -18,7 +23,8 @@ void WebSocketHandler::allocateWebSocket(AsyncWebServer *server)
 {
   if (mWebSocket)
   {
-    clearWebSocket();
+    // Already allocated & added once; keep stable lifetime
+    return;
   }
   mWebSocket = new AsyncWebSocket("/ws");
   mWebSocket->onEvent([this](AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len)
@@ -64,23 +70,53 @@ void WebSocketHandler::allocateWebSocket(AsyncWebServer *server)
 //   }
 // }
 
+// void WebSocketHandler::sendVarBlock(const char* block)
+// {
+//   if (!mWebSocket) {
+//     return; // guard against closed WebSocket
+//   }
+//   for (auto it = clients.begin(); it != clients.end(); /* no ++ */) {
+//     const uint32_t id = it->first;
+//     auto *c = mWebSocket->client(id);   // returns nullptr if not present
+//     if (!c) { it = clients.erase(it); continue; }
+//     mWebSocket->text(id, block);
+//     ++it;
+//   }
+// }
+
 void WebSocketHandler::sendVarBlock(const char* block)
 {
-  for (auto &clientEntry : clients)
-  {
-    uint32_t clientID = clientEntry.first;
-    mWebSocket->text(clientID, block);
+  if (!mWebSocket) return;
+
+  // Take a stable snapshot of IDs to avoid iterator invalidation
+  std::vector<uint32_t> ids;
+  ids.reserve(clients.size());
+  for (const auto& kv : clients) ids.push_back(kv.first);
+
+  for (uint32_t id : ids) {
+    AsyncWebSocketClient* c = mWebSocket->client(id);
+    if (!c) continue;                             // may have disconnected
+    if (!c->canSend()) continue;                  // avoid queue overflow/back-pressure
+    c->text(block);
   }
 }
 
 // Handle resetting the WebSocket and clearing client data after Wi-Fi reconnects
 void WebSocketHandler::clearWebSocket()
 {
-  delete mWebSocket;
-  mWebSocket = 0;
-  clients.clear();
+  // delete mWebSocket;
+  // mWebSocket = 0;
+  // clients.clear();
+  closeAll();
 }
 
+void WebSocketHandler::closeAll()
+{
+  if (mWebSocket) {
+    mWebSocket->closeAll();     // drops all clients, server keeps handler
+  }
+  clients.clear();
+}
 
 // Handle WebSocket messages from clients (subscriptions and parameter changes)
 void WebSocketHandler::handleWebSocketMessage(AsyncWebSocketClient *client, uint8_t *data, size_t len)

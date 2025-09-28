@@ -89,7 +89,7 @@ namespace stevesch
     // void handleRoot(AsyncWebServerRequest *request);
     void handleGetAll(AsyncWebServerRequest *request);
     void handleSet(AsyncWebServerRequest *request);
-    void handleConnectClient(AsyncEventSourceClient *client);
+    // void handleConnectClient(AsyncEventSourceClient *client);
     void handlePageNotFound(AsyncWebServerRequest *request);
 
     bool processFileRequest(AsyncWebServerRequest *request, const char* urlOverride=0);
@@ -105,8 +105,10 @@ namespace stevesch
     void queueNamedValue(const char *name, const char *value);
     void appendNamedValue(String& msgBlockOut, const char *name, const char *value);
 
-    void _flushSendQueue(); // assumes semaphore already acquired
-    void flushSendQueue(); // acquires semaphore
+    unsigned int _flushSendQueue(); // assumes semaphore already acquired
+    unsigned int flushSendQueue(); // acquires semaphore
+
+    void _discardSendQueue(); // assumes semaphore already acquired
 
     // Route /api/set?name=<var>&value=<value> to the proper function for variable assignment
     void receive(const String &name, const String &value);
@@ -139,6 +141,8 @@ namespace stevesch
 
     // AsyncEventSource mEvents;
     WebSocketHandler mSocketHandler;
+
+    unsigned long mLastFlushMs = 0;
 
     struct ReceivePair {
       String name;
