@@ -18,6 +18,7 @@
   const varSource = new EventTarget();
   const activeSubscriptions = new Set();
   const outboundQueue = [];
+  let socket;
   const HEARTBEAT_VAR = '_HB_';
   let lastHeartbeatMs = Date.now();
 
@@ -54,7 +55,6 @@
     });
   }
 
-  let socket;
   const reconnectInterval = 3000; // Try to reconnect every 3 seconds
 
   function deliverQueued() {
