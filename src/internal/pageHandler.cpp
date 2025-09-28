@@ -682,8 +682,10 @@ namespace stevesch
         if ((delta >= kMinGapMs) && mSocketHandler.isReady())
         {
           // mEvents.send(mSendQueue.c_str(), "_M_", millis());
-          mSocketHandler.sendVarBlock(mSendQueue.c_str());
-          mSendQueue.clear();
+          if (mSocketHandler.sendVarBlock(mSendQueue.c_str()))
+          {
+            mSendQueue.clear();
+          }
           mLastFlushMs = now;
         }
       } else {

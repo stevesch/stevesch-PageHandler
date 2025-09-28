@@ -20,7 +20,7 @@ public:
 
   void allocateWebSocket(AsyncWebServer *server);
   // void sendSensorUpdates();
-  void sendVarBlock(const char* block);
+  bool sendVarBlock(const char* block);
   void clearWebSocket();
   void closeAll(); // close all clients, keep handler instance
 

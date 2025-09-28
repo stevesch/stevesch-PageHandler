@@ -84,21 +84,42 @@ void WebSocketHandler::allocateWebSocket(AsyncWebServer *server)
 //   }
 // }
 
-void WebSocketHandler::sendVarBlock(const char* block)
+bool WebSocketHandler::sendVarBlock(const char* block)
 {
-  if (!mWebSocket) return;
+  if (!mWebSocket) {
+    return false;
+  }
+
+  bool allSent = true;
 
   // Take a stable snapshot of IDs to avoid iterator invalidation
   std::vector<uint32_t> ids;
   ids.reserve(clients.size());
-  for (const auto& kv : clients) ids.push_back(kv.first);
+  for (const auto& kv : clients) {
+    ids.push_back(kv.first);
+  }
 
+  std::vector<uint32_t> staleClients;
   for (uint32_t id : ids) {
     AsyncWebSocketClient* c = mWebSocket->client(id);
-    if (!c) continue;                             // may have disconnected
-    if (!c->canSend()) continue;                  // avoid queue overflow/back-pressure
+    if (!c) {
+      staleClients.push_back(id);
+      continue;
+    }
+    if (!c->canSend()) {
+      allSent = false;            // client backpressure – retry later
+      continue;
+    }
     c->text(block);
   }
+
+  if (!staleClients.empty()) {
+    for (uint32_t id : staleClients) {
+      clients.erase(id);
+    }
+  }
+
+  return allSent;
 }
 
 // Handle resetting the WebSocket and clearing client data after Wi-Fi reconnects
