@@ -16,6 +16,16 @@
   // TODO: connectWebSocket
 
   const varSource = new EventTarget();
+  const activeSubscriptions = new Set();
+  const outboundQueue = [];
+  const HEARTBEAT_VAR = '_HB_';
+  let lastHeartbeatMs = Date.now();
+
+  registerSubscription(HEARTBEAT_VAR);
+  varSource.addEventListener(HEARTBEAT_VAR, () => {
+    lastHeartbeatMs = Date.now();
+    quietIntervals = 0;
+  }, false);
 
   let quietIntervals = 0;
   window.varsBytes = 0;
@@ -25,8 +35,11 @@
   // Each strKv is a comma-separated pair of base64-encoded strings,
   // with the [0] being the variable name, and [1] being the new variable value.
   function processVarsMessage(msgBlock) {
+    if (!msgBlock || msgBlock.length === 0) {
+      return;
+    }
     window.varsCount += 1;
-    window.varsBytes += (msgBlock && msgBlock.length) || 0;
+    window.varsBytes += msgBlock.length;
     const strKvPairs = msgBlock.split(';');
     strKvPairs.forEach((strKv) => {
       const kv = strKv.split(',');
@@ -36,13 +49,70 @@
         const msg = new MessageEvent(varName, { data: varValue });
         varSource.dispatchEvent(msg);
       } catch (e) {
-        console.warn('Malformed message', kv[0], kv[1]);
+        console.warn('Malformed message block', strKv, e);
       }
     });
   }
 
   let socket;
   const reconnectInterval = 3000; // Try to reconnect every 3 seconds
+
+  function deliverQueued() {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    while (outboundQueue.length) {
+      const payload = outboundQueue.shift();
+      try {
+        socket.send(payload);
+      } catch (err) {
+        console.warn('Failed to send queued payload', err);
+        outboundQueue.unshift(payload);
+        break;
+      }
+    }
+  }
+
+  function queueSend(payload) {
+    if (!payload) {
+      return;
+    }
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      try {
+        socket.send(payload);
+        return;
+      } catch (err) {
+        console.warn('Immediate send failed, queueing', err);
+      }
+    }
+    outboundQueue.push(payload);
+    const maxQueue = 32;
+    if (outboundQueue.length > maxQueue) {
+      console.warn('Dropping oldest queued payload to limit backlog');
+      outboundQueue.shift();
+    }
+  }
+
+  function registerSubscription(name) {
+    if (!name || !name.length) {
+      return;
+    }
+    if (!activeSubscriptions.has(name)) {
+      activeSubscriptions.add(name);
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        queueSend(JSON.stringify({ subscribe: [name] }));
+        deliverQueued();
+      }
+    }
+  }
+
+  function applyOptimisticUpdate(name, value) {
+    if (!name) {
+      return;
+    }
+    const evt = new MessageEvent(name, { data: value });
+    varSource.dispatchEvent(evt);
+  }
 
   function connectWebSocket() {
     const socketName = 'ws';
@@ -52,17 +122,19 @@
 
     socket.onopen = () => {
       console.log('WebSocket connection opened.');
-
-      // Example: Subscribe to sensor1 and sensor2 after connection
-      // const subscribeMessage = JSON.stringify({ subscribe: ['sensor1', 'sensor2'] });
-      const subscribeMessage = JSON.stringify({ subscribe: ['*'] });
-      socket.send(subscribeMessage);
+      const subscribeList = Array.from(activeSubscriptions.values());
+      if (subscribeList.length) {
+        queueSend(JSON.stringify({ subscribe: subscribeList }));
+      }
+      deliverQueued();
     };
 
     socket.onmessage = (event) => {
       // console.log('Received message:', event.data);
       quietIntervals = 0;
+      lastHeartbeatMs = Date.now();
       processVarsMessage(event.data);
+      deliverQueued();
     };
 
     socket.onclose = () => {
@@ -82,6 +154,7 @@
 
   function evElement(source, name) {
     // replace innerHTML field of elements w/data-varinner attribute matching this event
+    registerSubscription(name);
     const qstr = `[data-varinner=${name}]`;
     const elist = document.querySelectorAll(qstr);
     source.addEventListener(name, (e) => {
@@ -360,6 +433,7 @@
     document.querySelectorAll('.chartEl').forEach((item) => {
       const name = item.dataset.varname;
       console.log(`Adding chart for ${name}`);
+      registerSubscription(name);
       attachChart(item, name);
     });
   }
@@ -527,9 +601,6 @@
       console.log('WARNING, PageHandler: reflections not replaced by server.');
       refls.length = 0;
     }
-
-    connectWebSocket();
-
     // if (serverSource) {
     //   // serverSource.addEventListener('open', function(/* e */) {
     //   //   quietIntervals = 0;
@@ -575,6 +646,7 @@
       // 'data-varname' field changes.
       document.querySelectorAll('.watcher').forEach((item) => {
         const name = item.dataset.varname;
+        registerSubscription(name);
         let fn;
         if (item.dataset.varscript) {
           // eslint-disable-next-line no-new-func
@@ -624,39 +696,36 @@
         const name = item.dataset.varname || item.dataset.getapi;
         console.log(`Adding sender for ${name}`);
         const handler = (e) => fn.call(item, e);
-        if (item.dataset.sendtypes) {
-          // accept 'change input' etc.
-          const ta = (`${item.dataset.sendtypes}`).match(/\b(\w+)\b/g);
-          if (ta) {
-            ta.forEach((tp) => {
-              if (tp) {
-                item.addEventListener(tp, handler);
-              }
-            });
-          }
-        } else {
-          // standard 'onchange' handler
-          item.addEventListener(defEvent, handler);
+        const sendTypes = `${item.dataset.sendtypes || ''}`;
+        const eventList = sendTypes.match(/\b(\w+)\b/g) || [];
+        if (item.type === 'range' && !eventList.includes('input')) {
+          eventList.push('input');
         }
+        if (!eventList.includes(defEvent)) {
+          eventList.push(defEvent);
+        }
+        if (eventList.length === 0) {
+          eventList.push(defEvent);
+        }
+        [...new Set(eventList)].forEach((tp) => {
+          if (tp) {
+            item.addEventListener(tp, handler);
+          }
+        });
       });
 
       attachRangeTips();
       attachCharts();
     }
 
+    connectWebSocket();
+
     const reloadCheckInterval = 4000;
     setInterval(() => {
-      quietIntervals += 1;
-      if (quietIntervals > 2) {
+      const now = Date.now();
+      if ((now - lastHeartbeatMs) > reloadCheckInterval * 3) {
         if (!window.db) {
-          console.log(`No communication from server for ${quietIntervals * reloadCheckInterval * 0.001} seconds`);
-          // in case of unresponsive server, attempt reload-- might be updating
-          if (quietIntervals > 3) {
-            quietIntervals = 0;
-
-            // console.log('Reloading page...');
-            // window.location.reload();
-          }
+          console.log('No communication from server (heartbeat timeout)');
         }
       }
     }, reloadCheckInterval);

@@ -5,6 +5,7 @@
 #include <base64.hpp>
 #include <utility>
 #include <stdio.h>
+#include <cstring>
 
 #include "pageHandler.h"
 
@@ -64,6 +65,11 @@ namespace
 
 namespace stevesch
 {
+  namespace {
+    constexpr size_t kMaxEncodedMessageLen = 1600; // guard against AsyncWebSocket buffer exhaustion
+    constexpr size_t kSnapshotChunkLen = 600;       // per-message chunk during snapshot send
+  }
+
   PageHandler::PageHandler() :
     // mEvents("/events"),
     mRestartTime(0), mEnableAsync(false)
@@ -654,9 +660,19 @@ namespace stevesch
       value = "";
     }
 
+    if ((strcmp(name, "COLORDATA") == 0) && (strlen(value) > 400)) {
+      Serial.println("### Dropping COLORDATA update: payload too large for state channel");
+      return;
+    }
+
     String encoded;
     appendNamedValue(encoded, name, value);
     if (!encoded.length()) {
+      return;
+    }
+
+    if (encoded.length() > kMaxEncodedMessageLen) {
+      Serial.printf("### Dropping message for %s: encoded len %u exceeds limit\n", name, (unsigned)encoded.length());
       return;
     }
 
@@ -710,16 +726,50 @@ namespace stevesch
   }
 
   void PageHandler::handleWebSocketConnect(AsyncWebSocketClient *client) {
-    String msgBlock;
-    bundleAllServerValues(msgBlock);
-    if (msgBlock.length()) {
-      if (!mSocketHandler.sendDirect(client, msgBlock)) {
+    auto sendChunk = [&](String &chunk) {
+      if (!chunk.length()) {
+        return;
+      }
+      if (chunk.length() > kMaxEncodedMessageLen) {
+        Serial.printf("### Snapshot chunk exceeded max len (%u), truncating\n", (unsigned)chunk.length());
+        chunk.remove(kMaxEncodedMessageLen);
+      }
+      if (!mSocketHandler.sendDirect(client, chunk)) {
         xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
-        mSocketHandler.queueBroadcast(std::move(msgBlock));
+        mSocketHandler.queueBroadcast(chunk);
         xSemaphoreGive(sSendQueueKey);
         mSocketHandler.flush();
       }
+      chunk.clear();
+    };
+
+    String chunk;
+    for (auto &&it : mProcessorRegistry)
+    {
+      const String &name = it.first;
+      ProcRegistryEntry &entry = it.second;
+      String value = (entry.procFn)(name);
+      entry.lastSentValue = value;
+
+      String encoded;
+      appendNamedValue(encoded, name.c_str(), value.c_str());
+      if (!encoded.length()) {
+        continue;
+      }
+
+      if (!chunk.length()) {
+        chunk = encoded;
+      } else if ((chunk.length() + 1 + encoded.length()) > kSnapshotChunkLen) {
+        sendChunk(chunk);
+        chunk = encoded;
+      } else {
+        chunk += ';';
+        chunk += encoded;
+      }
     }
+
+    sendChunk(chunk);
+    mSocketHandler.flush();
     mLastHeartbeatMs = millis();
   }
 
