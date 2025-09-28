@@ -1,4 +1,5 @@
 #include <ArduinoJson.h>
+#include <limits>
 #include <vector>
 
 #include "./webSocketHandler.h"
@@ -70,47 +71,157 @@ void WebSocketHandler::allocateWebSocket(AsyncWebServer *server)
 //   }
 // }
 
-// void WebSocketHandler::sendVarBlock(const char* block)
-// {
-//   if (!mWebSocket) {
-//     return; // guard against closed WebSocket
-//   }
-//   for (auto it = clients.begin(); it != clients.end(); /* no ++ */) {
-//     const uint32_t id = it->first;
-//     auto *c = mWebSocket->client(id);   // returns nullptr if not present
-//     if (!c) { it = clients.erase(it); continue; }
-//     mWebSocket->text(id, block);
-//     ++it;
-//   }
-// }
-
-bool WebSocketHandler::sendVarBlock(const char* block)
+void WebSocketHandler::queueBroadcast(const String& payload)
 {
-  if (!mWebSocket) {
+  queueBroadcast(String(payload));
+}
+
+void WebSocketHandler::queueBroadcast(String&& payload)
+{
+  if (!payload.length()) {
+    return;
+  }
+
+  QueuedMessage message;
+  message.id = mNextMessageId++;
+  message.payload = std::move(payload);
+  mBroadcastQueue.push_back(std::move(message));
+  trimQueueToLimit();
+}
+
+bool WebSocketHandler::sendDirect(AsyncWebSocketClient *client, const String &payload)
+{
+  if (!client || !client->canSend()) {
+    return false;
+  }
+  client->text(payload);
+  return true;
+}
+
+bool WebSocketHandler::hasSubscribers(const String& name) const
+{
+  if (clients.empty()) {
     return false;
   }
 
-  bool allSent = true;
+  const String wildcard("*");
+  for (const auto &entry : clients) {
+    const auto &subs = entry.second.subscribedVariables;
+    if (subs.empty()) {
+      continue;
+    }
+    if (subs.find(wildcard) != subs.end()) {
+      return true;
+    }
+    if (subs.find(name) != subs.end()) {
+      return true;
+    }
+  }
 
-  // Take a stable snapshot of IDs to avoid iterator invalidation
-  std::vector<uint32_t> ids;
-  ids.reserve(clients.size());
-  for (const auto& kv : clients) {
-    ids.push_back(kv.first);
+  return false;
+}
+
+void WebSocketHandler::trimQueueToLimit()
+{
+  if (mBroadcastQueue.size() <= kMaxQueuedMessages) {
+    return;
+  }
+
+  while (mBroadcastQueue.size() > kMaxQueuedMessages) {
+    const auto droppedId = mBroadcastQueue.front().id;
+    mBroadcastQueue.pop_front();
+    Serial.printf("### Dropping broadcast message %u due to queue overflow\n", droppedId);
+    for (auto &entry : clients) {
+      if (entry.second.lastSentId < droppedId) {
+        entry.second.lastSentId = droppedId;
+      }
+    }
+  }
+}
+
+uint32_t WebSocketHandler::newestMessageId() const
+{
+  if (mBroadcastQueue.empty()) {
+    return mNextMessageId ? (mNextMessageId - 1) : 0;
+  }
+  return mBroadcastQueue.back().id;
+}
+
+void WebSocketHandler::purgeAcknowledged()
+{
+  if (mBroadcastQueue.empty()) {
+    return;
+  }
+
+  if (clients.empty()) {
+    mBroadcastQueue.clear();
+    return;
+  }
+
+  uint32_t minAck = std::numeric_limits<uint32_t>::max();
+  bool haveAck = false;
+  for (const auto &entry : clients) {
+    minAck = std::min(minAck, entry.second.lastSentId);
+    haveAck = true;
+  }
+
+  if (!haveAck) {
+    return;
+  }
+
+  while (!mBroadcastQueue.empty() && mBroadcastQueue.front().id <= minAck) {
+    mBroadcastQueue.pop_front();
+  }
+}
+
+void WebSocketHandler::flush()
+{
+  if (!mWebSocket || mBroadcastQueue.empty()) {
+    purgeAcknowledged();
+    return;
   }
 
   std::vector<uint32_t> staleClients;
-  for (uint32_t id : ids) {
-    AsyncWebSocketClient* c = mWebSocket->client(id);
-    if (!c) {
+
+  for (auto &entry : clients) {
+    const uint32_t id = entry.first;
+    auto &clientData = entry.second;
+    AsyncWebSocketClient *client = mWebSocket->client(id);
+    if (!client) {
       staleClients.push_back(id);
       continue;
     }
-    if (!c->canSend()) {
-      allSent = false;            // client backpressure – retry later
-      continue;
+
+    bool sentAny = false;
+    for (const auto &message : mBroadcastQueue) {
+      if (message.id <= clientData.lastSentId) {
+        continue;
+      }
+      if (!client->canSend()) {
+        break;
+      }
+
+      client->text(message.payload);
+      clientData.lastSentId = message.id;
+      clientData.stalledFlushes = 0;
+      sentAny = true;
     }
-    c->text(block);
+
+    if (!sentAny) {
+      if (!client->canSend()) {
+        if (clientData.stalledFlushes < kMaxStalledFlushes) {
+          ++clientData.stalledFlushes;
+        }
+        if (clientData.stalledFlushes >= kMaxStalledFlushes) {
+          Serial.printf("### Closing stalled websocket client %u\n", id);
+          client->close();
+          staleClients.push_back(id);
+          continue;
+        }
+      } else {
+        clientData.stalledFlushes = 0;
+      }
+    }
   }
 
   if (!staleClients.empty()) {
@@ -119,7 +230,7 @@ bool WebSocketHandler::sendVarBlock(const char* block)
     }
   }
 
-  return allSent;
+  purgeAcknowledged();
 }
 
 // Handle resetting the WebSocket and clearing client data after Wi-Fi reconnects
@@ -137,6 +248,7 @@ void WebSocketHandler::closeAll()
     mWebSocket->closeAll();     // drops all clients, server keeps handler
   }
   clients.clear();
+  mBroadcastQueue.clear();
 }
 
 // Handle WebSocket messages from clients (subscriptions and parameter changes)
@@ -193,6 +305,10 @@ void WebSocketHandler::onEvent(AsyncWebSocket *server, AsyncWebSocketClient *cli
   if (type == WS_EVT_CONNECT)
   {
     Serial.printf("Client %u connected\n", client->id());
+    auto &clientData = clients[client->id()];
+    clientData.subscribedVariables.clear();
+    clientData.lastSentId = newestMessageId();
+    clientData.stalledFlushes = 0;
     handleWebSocketConnect(client);
   }
   else if (type == WS_EVT_DISCONNECT)

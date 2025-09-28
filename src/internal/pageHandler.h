@@ -56,6 +56,8 @@ namespace stevesch
 
     int snoopUpdatedServerValues() const;
 
+    bool hasSubscribers(const String &name) const;
+
     void registerProcessor(const String &var, procFn_t fn);
     void registerReceiver(const String &var, recvFn_t fn);
 
@@ -104,11 +106,7 @@ namespace stevesch
     // void sendNamedValue(const char *name, const char *value);
     void queueNamedValue(const char *name, const char *value);
     void appendNamedValue(String& msgBlockOut, const char *name, const char *value);
-
-    unsigned int _flushSendQueue(); // assumes semaphore already acquired
-    unsigned int flushSendQueue(); // acquires semaphore
-
-    void _discardSendQueue(); // assumes semaphore already acquired
+    void ensureHeartbeat();
 
     // Route /api/set?name=<var>&value=<value> to the proper function for variable assignment
     void receive(const String &name, const String &value);
@@ -141,8 +139,7 @@ namespace stevesch
 
     // AsyncEventSource mEvents;
     WebSocketHandler mSocketHandler;
-
-    unsigned long mLastFlushMs = 0;
+    unsigned long mLastHeartbeatMs = 0;
 
     struct ReceivePair {
       String name;
@@ -150,14 +147,6 @@ namespace stevesch
     };
     std::deque<ReceivePair> mReceivedQueue;
 
-    struct ClientData {
-      std::set<String> mSubscribedVariables;
-    };
-
-    std::map<uint32_t, ClientData> mClients;
-
-    // accumulated messages to be sent
-    String mSendQueue;
     String mDefaultPage;
 
     long mRestartTime;

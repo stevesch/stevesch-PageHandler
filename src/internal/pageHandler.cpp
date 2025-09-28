@@ -3,6 +3,8 @@
 #include "reloader.h"
 // #include <pgmspace.h>   // for PROGMEM
 #include <base64.hpp>
+#include <utility>
+#include <stdio.h>
 
 #include "pageHandler.h"
 
@@ -155,7 +157,8 @@ namespace stevesch
   void PageHandler::loop()
   {
     processReceivedQueue();
-    flushSendQueue();
+    ensureHeartbeat();
+    mSocketHandler.flush();
 
     if (mRestartTime)
     {
@@ -218,6 +221,7 @@ namespace stevesch
         msgBlockOut += ';';
       }
       appendNamedValue(msgBlockOut, name.c_str(), value.c_str());
+      entry.lastSentValue = value;
 
       if (--numBeforeYield <= 0) {
         yield();
@@ -245,6 +249,11 @@ namespace stevesch
         }
       }
     }
+  }
+
+  bool PageHandler::hasSubscribers(const String &name) const
+  {
+    return mSocketHandler.hasSubscribers(name);
   }
 
   int PageHandler::processAndSendUpdatedServerValues(int maxToSend, int startHint)
@@ -622,6 +631,13 @@ namespace stevesch
 
   void PageHandler::appendNamedValue(String& msgBlockOut, const char *name, const char *value)
   {
+    if (!name) {
+      name = "";
+    }
+    if (!value) {
+      value = "";
+    }
+
     size_t lenName = strlen(name);
     size_t lenValue = strlen(value);
     size_t lenNameEncoded = encode_base64_length(lenName);
@@ -631,77 +647,41 @@ namespace stevesch
 
   void PageHandler::queueNamedValue(const char *name, const char *value)
   {
-    size_t lenName = strlen(name);
-    size_t lenValue = strlen(value);
-    size_t lenNameEncoded = encode_base64_length(lenName);
-    size_t lenValueEncoded = encode_base64_length(lenValue);
-
-    xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
-    const size_t origQueueLength = mSendQueue.length();
-    if (origQueueLength > 0)
-    {
-      constexpr size_t kMaxSendQueueChars = 512;
-      constexpr size_t kDiscardQueueLimit = 1024;
-      constexpr size_t overhead = 2; // for , and potential ;
-      const size_t finalLength = origQueueLength + lenNameEncoded + lenValueEncoded + overhead;
-      if (finalLength > kMaxSendQueueChars)
-      {
-        const unsigned int remain = _flushSendQueue();
-        if (remain != 0) {
-          if (remain >= kDiscardQueueLimit) {
-            Serial.printf("### Discarding queue, length: %d\n", remain);
-            _discardSendQueue();
-          } else {
-            // still too big, but not too big to discard:
-            mSendQueue += ';';
-          }
-        }
-      }
-      else
-      {
-        mSendQueue += ';';
-      }
+    if (!name) {
+      name = "";
+    }
+    if (!value) {
+      value = "";
     }
 
-    encodeVar(mSendQueue, name, lenName, lenNameEncoded, value, lenValue, lenValueEncoded);
+    String encoded;
+    appendNamedValue(encoded, name, value);
+    if (!encoded.length()) {
+      return;
+    }
+
+    xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
+    mSocketHandler.queueBroadcast(std::move(encoded));
     xSemaphoreGive(sSendQueueKey);
   }
 
-  void PageHandler::_discardSendQueue() {
-    mSendQueue.clear();
-  }
-
-  unsigned int PageHandler::_flushSendQueue()
+  void PageHandler::ensureHeartbeat()
   {
-    if (mSendQueue.length() > 0) {
-      // if not connected, we don't even try to actually send:
-      if (WiFi.isConnected() && mSocketHandler.hasClients()) {
-        const unsigned long now = millis();
-        const unsigned long kMinGapMs = 30;   // ~33 fps max
-        const int delta = now - mLastFlushMs;
-        if ((delta >= kMinGapMs) && mSocketHandler.isReady())
-        {
-          // mEvents.send(mSendQueue.c_str(), "_M_", millis());
-          if (mSocketHandler.sendVarBlock(mSendQueue.c_str()))
-          {
-            mSendQueue.clear();
-          }
-          mLastFlushMs = now;
-        }
-      } else {
-        mSendQueue.clear();
-      }
+    constexpr unsigned long kHeartbeatIntervalMs = 5000;
+    const unsigned long now = millis();
+    if (!mSocketHandler.hasClients()) {
+      mLastHeartbeatMs = now;
+      return;
     }
-    return mSendQueue.length();
-  }
 
-  unsigned int PageHandler::flushSendQueue()
-  {
-    unsigned int remain = 0;
-    xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
-    remain = _flushSendQueue();
-    xSemaphoreGive(sSendQueueKey);
-    return remain;
+    if ((now - mLastHeartbeatMs) < kHeartbeatIntervalMs) {
+      return;
+    }
+
+    mLastHeartbeatMs = now;
+    char heartbeatValue[16];
+    snprintf(heartbeatValue, sizeof(heartbeatValue), "%lu", now);
+    queueNamedValue("_HB_", heartbeatValue);
   }
 
   void PageHandler::receive(const String &name, const String &value)
@@ -730,13 +710,17 @@ namespace stevesch
   }
 
   void PageHandler::handleWebSocketConnect(AsyncWebSocketClient *client) {
-    // we're being lazy and sending everything to all clients when any client connects:
-    xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
-    _flushSendQueue();
     String msgBlock;
     bundleAllServerValues(msgBlock);
-    mSendQueue = msgBlock;
-    xSemaphoreGive(sSendQueueKey);
+    if (msgBlock.length()) {
+      if (!mSocketHandler.sendDirect(client, msgBlock)) {
+        xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
+        mSocketHandler.queueBroadcast(std::move(msgBlock));
+        xSemaphoreGive(sSendQueueKey);
+        mSocketHandler.flush();
+      }
+    }
+    mLastHeartbeatMs = millis();
   }
 
   void PageHandler::handleIncomingValue(const String& key, const String& value) {
