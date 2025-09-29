@@ -36,7 +36,7 @@ void WebSocketHandler::allocateWebSocket(AsyncWebServer *server)
 // Send sensor updates to clients based on their subscriptions
 // void WebSocketHandler::sendSensorUpdates()
 // {
-//   StaticJsonDocument<200> jsonDoc;
+//   StaticJsonDocument<2048> jsonDoc;
 
 //   for (auto &clientEntry : clients)
 //   {
@@ -208,18 +208,12 @@ void WebSocketHandler::flush()
     }
 
     if (!sentAny) {
-      if (!client->canSend()) {
-        if (clientData.stalledFlushes < kMaxStalledFlushes) {
+      if (client->canSend()) {
+        clientData.stalledFlushes = 0;
+      } else {
+        if (clientData.stalledFlushes < 0xff) {
           ++clientData.stalledFlushes;
         }
-        if (clientData.stalledFlushes >= kMaxStalledFlushes) {
-          Serial.printf("### Closing stalled websocket client %u\n", id);
-          client->close();
-          staleClients.push_back(id);
-          continue;
-        }
-      } else {
-        clientData.stalledFlushes = 0;
       }
     }
   }
@@ -254,12 +248,26 @@ void WebSocketHandler::closeAll()
 // Handle WebSocket messages from clients (subscriptions and parameter changes)
 void WebSocketHandler::handleWebSocketMessage(AsyncWebSocketClient *client, uint8_t *data, size_t len)
 {
-  StaticJsonDocument<200> jsonDoc;
+  StaticJsonDocument<2048> jsonDoc;
   DeserializationError error = deserializeJson(jsonDoc, data, len);
 
   if (error)
   {
-    Serial.println("Failed to parse WebSocket message");
+    Serial.print("Failed to parse WebSocket message: len=");
+    Serial.println(len);
+    String raw;
+    const size_t kMaxLog = 80;
+    size_t toCopy = std::min(kMaxLog, len);
+    raw.reserve(toCopy + 1);
+    for (size_t i = 0; i < toCopy; ++i) {
+      char ch = static_cast<char>(data[i]);
+      if (ch >= 32 && ch < 127) {
+        raw += ch;
+      } else {
+        raw += '?';
+      }
+    }
+    Serial.printf(" Data='%s'", raw.c_str());
     return;
   }
 

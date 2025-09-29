@@ -23,6 +23,9 @@
   const colorChunkPrefix = '@chunk|';
   const HEARTBEAT_VAR = '_HB_';
   let lastHeartbeatMs = Date.now();
+  let subscriptionsDirty = false;
+  let subscriptionFlushTimer = null;
+  const kSubscriptionDebounceMs = 50;
 
   registerSubscription(HEARTBEAT_VAR);
   varSource.addEventListener(HEARTBEAT_VAR, () => {
@@ -99,6 +102,30 @@
     }
   }
 
+  function updateServerSubscriptions() {
+    if (subscriptionFlushTimer) {
+      clearTimeout(subscriptionFlushTimer);
+      subscriptionFlushTimer = null;
+    }
+    subscriptionsDirty = false;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const payload = JSON.stringify({ subscribe: Array.from(activeSubscriptions.values()) });
+    queueSend(payload);
+    deliverQueued();
+  }
+
+  function scheduleSubscriptionFlush() {
+    subscriptionsDirty = true;
+    if (subscriptionFlushTimer) {
+      return;
+    }
+    subscriptionFlushTimer = setTimeout(() => {
+      updateServerSubscriptions();
+    }, kSubscriptionDebounceMs);
+  }
+
   function handleColorChunk(rawValue) {
     const parts = rawValue.split('|');
     if (parts.length < 5) {
@@ -141,10 +168,19 @@
     }
     if (!activeSubscriptions.has(name)) {
       activeSubscriptions.add(name);
-      if (socket && socket.readyState === WebSocket.OPEN) {
-        queueSend(JSON.stringify({ subscribe: [name] }));
-        deliverQueued();
+      scheduleSubscriptionFlush();
+    }
+  }
+
+  function unregisterSubscription(name) {
+    if (!name || !name.length) {
+      return;
+    }
+    if (activeSubscriptions.delete(name)) {
+      if (name === 'COLORDATA') {
+        colorDataChunks.clear();
       }
+      scheduleSubscriptionFlush();
     }
   }
 
@@ -164,11 +200,7 @@
 
     socket.onopen = () => {
       console.log('WebSocket connection opened.');
-      const subscribeList = Array.from(activeSubscriptions.values());
-      if (subscribeList.length) {
-        queueSend(JSON.stringify({ subscribe: subscribeList }));
-      }
-      deliverQueued();
+      updateServerSubscriptions();
     };
 
     socket.onmessage = (event) => {
@@ -186,7 +218,6 @@
 
     socket.onerror = (error) => {
       console.log('WebSocket error:', error);
-      socket.close(); // Close the connection and trigger reconnect
     };
   }
 
@@ -196,9 +227,15 @@
 
   function evElement(source, name) {
     // replace innerHTML field of elements w/data-varinner attribute matching this event
-    registerSubscription(name);
     const qstr = `[data-varinner=${name}]`;
     const elist = document.querySelectorAll(qstr);
+    const shouldSubscribe = elist.length && Array.from(elist).some((el) => el.dataset.subscribelazy !== '1');
+    if (shouldSubscribe) {
+      registerSubscription(name);
+    }
+    if (!elist.length) {
+      return;
+    }
     source.addEventListener(name, (e) => {
       quietIntervals = 0;
       const value = e.data;
@@ -563,10 +600,9 @@
     //   xhr.send();
     // }
     function sendSetValue(name, value) {
-      if (socket) {
-        const msg = JSON.stringify({ set: { [name]: value } });
-        socket.send(msg);
-      }
+      const msg = JSON.stringify({ set: { [name]: value } });
+      queueSend(msg);
+      applyOptimisticUpdate(name, value);
     }
 
     function sendCheckboxState(/* e */) {
@@ -688,7 +724,10 @@
       // 'data-varname' field changes.
       document.querySelectorAll('.watcher').forEach((item) => {
         const name = item.dataset.varname;
-        registerSubscription(name);
+        const lazy = item.dataset.subscribelazy === '1';
+        if (!lazy) {
+          registerSubscription(name);
+        }
         let fn;
         if (item.dataset.varscript) {
           // eslint-disable-next-line no-new-func
@@ -761,6 +800,21 @@
     }
 
     connectWebSocket();
+
+    window.pageSubscriptions = {
+      subscribe: registerSubscription,
+      unsubscribe: unregisterSubscription,
+      isSubscribed: (name) => activeSubscriptions.has(name),
+      clearColorData: () => colorDataChunks.clear()
+    };
+
+    if (window.pendingPageSubscriptions) {
+      window.pendingPageSubscriptions.forEach((name) => {
+        registerSubscription(name);
+      });
+      window.pendingPageSubscriptions.clear();
+      updateServerSubscriptions();
+    }
 
     const reloadCheckInterval = 4000;
     setInterval(() => {

@@ -694,7 +694,7 @@ namespace stevesch
       chunk += '|';
       chunk += String((unsigned long)totalChunks);
       chunk += '|';
-      chunk += String(value + offset, bodyLen);
+      chunk += String(value + offset, (unsigned int)bodyLen);
 
       String encoded;
       appendNamedValue(encoded, "COLORDATA", chunk.c_str());
@@ -718,7 +718,7 @@ namespace stevesch
       value = "";
     }
 
-    if ((strcmp(name, "COLORDATA") == 0) && (strlen(value) > kColorDataChunkThreshold)) {
+    if (strcmp(name, "COLORDATA") == 0) {
       queueColorDataChunks(value);
       return;
     }
