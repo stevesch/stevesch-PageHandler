@@ -107,6 +107,8 @@ namespace stevesch
     void queueNamedValue(const char *name, const char *value);
     void appendNamedValue(String& msgBlockOut, const char *name, const char *value);
     void ensureHeartbeat();
+    void queueColorDataChunks(const char *value);
+    void enqueueEncoded(String &&encoded);
 
     // Route /api/set?name=<var>&value=<value> to the proper function for variable assignment
     void receive(const String &name, const String &value);

@@ -4,6 +4,7 @@
 // #include <pgmspace.h>   // for PROGMEM
 #include <base64.hpp>
 #include <utility>
+#include <algorithm>
 #include <stdio.h>
 #include <cstring>
 
@@ -68,7 +69,11 @@ namespace stevesch
   namespace {
     constexpr size_t kMaxEncodedMessageLen = 1600; // guard against AsyncWebSocket buffer exhaustion
     constexpr size_t kSnapshotChunkLen = 600;       // per-message chunk during snapshot send
+    constexpr size_t kColorDataChunkThreshold = 400;
+    constexpr size_t kColorDataChunkBody = 320;
   }
+
+  static uint32_t sColorDataSeq = 0;
 
   PageHandler::PageHandler() :
     // mEvents("/events"),
@@ -651,6 +656,59 @@ namespace stevesch
     encodeVar(msgBlockOut, name, lenName, lenNameEncoded, value, lenValue, lenValueEncoded);
   }
 
+  void PageHandler::enqueueEncoded(String &&encoded)
+  {
+    if (!encoded.length()) {
+      return;
+    }
+    xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
+    mSocketHandler.queueBroadcast(std::move(encoded));
+    xSemaphoreGive(sSendQueueKey);
+  }
+
+  void PageHandler::queueColorDataChunks(const char *value)
+  {
+    if (!value) {
+      value = "";
+    }
+    const size_t len = strlen(value);
+    if (!len) {
+      return;
+    }
+
+    ++sColorDataSeq;
+    const uint32_t seq = sColorDataSeq;
+    const size_t chunkBody = kColorDataChunkBody;
+    const size_t totalChunks = (len + chunkBody - 1) / chunkBody;
+
+    for (size_t chunkIndex = 0; chunkIndex < totalChunks; ++chunkIndex) {
+      const size_t offset = chunkIndex * chunkBody;
+      const size_t bodyLen = std::min(chunkBody, len - offset);
+
+      String chunk;
+      chunk.reserve(bodyLen + 32);
+      chunk += "@chunk|";
+      chunk += String((unsigned long)seq);
+      chunk += '|';
+      chunk += String((unsigned long)chunkIndex);
+      chunk += '|';
+      chunk += String((unsigned long)totalChunks);
+      chunk += '|';
+      chunk += String(value + offset, bodyLen);
+
+      String encoded;
+      appendNamedValue(encoded, "COLORDATA", chunk.c_str());
+      if (!encoded.length()) {
+        continue;
+      }
+      if (encoded.length() > kMaxEncodedMessageLen) {
+        Serial.printf("### COLORDATA chunk len %u exceeds limit", (unsigned)encoded.length());
+        continue;
+      }
+      enqueueEncoded(std::move(encoded));
+    }
+  }
+
   void PageHandler::queueNamedValue(const char *name, const char *value)
   {
     if (!name) {
@@ -660,8 +718,8 @@ namespace stevesch
       value = "";
     }
 
-    if ((strcmp(name, "COLORDATA") == 0) && (strlen(value) > 400)) {
-      Serial.println("### Dropping COLORDATA update: payload too large for state channel");
+    if ((strcmp(name, "COLORDATA") == 0) && (strlen(value) > kColorDataChunkThreshold)) {
+      queueColorDataChunks(value);
       return;
     }
 
@@ -672,14 +730,17 @@ namespace stevesch
     }
 
     if (encoded.length() > kMaxEncodedMessageLen) {
-      Serial.printf("### Dropping message for %s: encoded len %u exceeds limit\n", name, (unsigned)encoded.length());
+      if (strcmp(name, "COLORDATA") == 0) {
+        queueColorDataChunks(value);
+      } else {
+        Serial.printf("### Dropping message for %s: encoded len %u exceeds limit", name, (unsigned)encoded.length());
+      }
       return;
     }
 
-    xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
-    mSocketHandler.queueBroadcast(std::move(encoded));
-    xSemaphoreGive(sSendQueueKey);
+    enqueueEncoded(std::move(encoded));
   }
+
 
   void PageHandler::ensureHeartbeat()
   {

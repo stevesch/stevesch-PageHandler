@@ -19,6 +19,8 @@
   const activeSubscriptions = new Set();
   const outboundQueue = [];
   let socket;
+  const colorDataChunks = new Map();
+  const colorChunkPrefix = '@chunk|';
   const HEARTBEAT_VAR = '_HB_';
   let lastHeartbeatMs = Date.now();
 
@@ -47,6 +49,10 @@
       try {
         const varName = atob(kv[0]);
         const varValue = atob(kv[1]);
+        if (varName === 'COLORDATA' && varValue.startsWith(colorChunkPrefix)) {
+          handleColorChunk(varValue);
+          return;
+        }
         const msg = new MessageEvent(varName, { data: varValue });
         varSource.dispatchEvent(msg);
       } catch (e) {
@@ -90,6 +96,42 @@
     if (outboundQueue.length > maxQueue) {
       console.warn('Dropping oldest queued payload to limit backlog');
       outboundQueue.shift();
+    }
+  }
+
+  function handleColorChunk(rawValue) {
+    const parts = rawValue.split('|');
+    if (parts.length < 5) {
+      console.warn('Malformed COLORDATA chunk', rawValue);
+      return;
+    }
+    const seq = parts[1];
+    const index = Number(parts[2]);
+    const total = Number(parts[3]);
+    const data = parts.slice(4).join('|');
+    if (!Number.isFinite(index) || !Number.isFinite(total) || total <= 0 || index < 0 || index >= total) {
+      console.warn('Invalid COLORDATA chunk header', rawValue);
+      return;
+    }
+    let entry = colorDataChunks.get(seq);
+    if (!entry) {
+      entry = { total, received: 0, chunks: new Array(total) };
+      colorDataChunks.set(seq, entry);
+    } else if (entry.total !== total) {
+      entry.total = total;
+      if (entry.chunks.length < total) {
+        entry.chunks.length = total;
+      }
+    }
+    if (!entry.chunks[index]) {
+      entry.received += 1;
+    }
+    entry.chunks[index] = data;
+    if (entry.received >= entry.total) {
+      const full = entry.chunks.join('');
+      colorDataChunks.delete(seq);
+      const msg = new MessageEvent('COLORDATA', { data: full });
+      varSource.dispatchEvent(msg);
     }
   }
 
