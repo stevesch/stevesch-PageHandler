@@ -5,6 +5,7 @@
 #include <base64.hpp>
 #include <utility>
 #include <algorithm>
+#include <vector>
 #include <stdio.h>
 #include <cstring>
 
@@ -69,8 +70,8 @@ namespace stevesch
   namespace {
     constexpr size_t kMaxEncodedMessageLen = 1600; // guard against AsyncWebSocket buffer exhaustion
     constexpr size_t kSnapshotChunkLen = 600;       // per-message chunk during snapshot send
-    constexpr size_t kColorDataChunkThreshold = 400;
     constexpr size_t kColorDataChunkBody = 320;
+    constexpr size_t kMaxPendingVars = 256;
   }
 
   static uint32_t sColorDataSeq = 0;
@@ -168,6 +169,7 @@ namespace stevesch
   void PageHandler::loop()
   {
     processReceivedQueue();
+    flushPendingVars();
     ensureHeartbeat();
     mSocketHandler.flush();
 
@@ -718,6 +720,10 @@ namespace stevesch
       value = "";
     }
 
+    if (!mSocketHandler.hasClients()) {
+      return;
+    }
+
     if (strcmp(name, "COLORDATA") == 0) {
       queueColorDataChunks(value);
       return;
@@ -730,16 +736,91 @@ namespace stevesch
     }
 
     if (encoded.length() > kMaxEncodedMessageLen) {
-      if (strcmp(name, "COLORDATA") == 0) {
-        queueColorDataChunks(value);
-      } else {
-        Serial.printf("### Dropping message for %s: encoded len %u exceeds limit", name, (unsigned)encoded.length());
-      }
+      Serial.printf("### Dropping message for %s: encoded len %u exceeds limit\n", name, (unsigned)encoded.length());
       return;
     }
 
-    enqueueEncoded(std::move(encoded));
+    xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
+    auto it = mPendingVarMap.find(name);
+    if (it == mPendingVarMap.end()) {
+      mPendingVarOrder.push_back(String(name));
+    }
+    mPendingVarMap[name] = std::move(encoded);
+    while (mPendingVarOrder.size() > kMaxPendingVars) {
+      const String &oldest = mPendingVarOrder.front();
+      mPendingVarMap.erase(oldest);
+      mPendingVarOrder.pop_front();
+    }
+    xSemaphoreGive(sSendQueueKey);
   }
+
+
+  unsigned int PageHandler::flushPendingVars()
+  {
+    if (!mSocketHandler.hasClients()) {
+      xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
+      mPendingVarMap.clear();
+      mPendingVarOrder.clear();
+      xSemaphoreGive(sSendQueueKey);
+      return 0;
+    }
+
+    unsigned int sent = 0;
+    std::vector<String> toSend;
+
+    xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
+    while (!mPendingVarOrder.empty()) {
+      String payload;
+      payload.reserve(512);
+      bool appended = false;
+      auto itOrder = mPendingVarOrder.begin();
+      while (itOrder != mPendingVarOrder.end()) {
+        const String &varNameRef = *itOrder;
+        auto mapIt = mPendingVarMap.find(varNameRef);
+        if (mapIt == mPendingVarMap.end()) {
+          itOrder = mPendingVarOrder.erase(itOrder);
+          continue;
+        }
+        const String &encoded = mapIt->second;
+        if (encoded.length() > kMaxEncodedMessageLen) {
+          Serial.printf("### Dropping message for %s: encoded len %u exceeds limit\n", varNameRef.c_str(), (unsigned)encoded.length());
+          mPendingVarMap.erase(mapIt);
+          itOrder = mPendingVarOrder.erase(itOrder);
+          continue;
+        }
+        const size_t extra = encoded.length() + (payload.length() ? 1 : 0);
+        if (payload.length() && (payload.length() + extra) > kMaxEncodedMessageLen) {
+          break;
+        }
+        if (payload.length()) {
+          payload += ';';
+        }
+        payload += encoded;
+        appended = true;
+        mPendingVarMap.erase(mapIt);
+        itOrder = mPendingVarOrder.erase(itOrder);
+      }
+
+      if (!appended) {
+        break;
+      }
+
+      if (payload.length()) {
+        toSend.emplace_back(std::move(payload));
+      }
+    }
+    xSemaphoreGive(sSendQueueKey);
+
+    for (auto &msg : toSend) {
+      mSocketHandler.queueBroadcast(std::move(msg));
+      ++sent;
+    }
+
+    return sent;
+  }
+
+
+
 
 
   void PageHandler::ensureHeartbeat()
@@ -832,6 +913,7 @@ namespace stevesch
     sendChunk(chunk);
     mSocketHandler.flush();
     mLastHeartbeatMs = millis();
+    flushPendingVars();
   }
 
   void PageHandler::handleIncomingValue(const String& key, const String& value) {

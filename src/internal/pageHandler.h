@@ -109,6 +109,7 @@ namespace stevesch
     void ensureHeartbeat();
     void queueColorDataChunks(const char *value);
     void enqueueEncoded(String &&encoded);
+    unsigned int flushPendingVars();
 
     // Route /api/set?name=<var>&value=<value> to the proper function for variable assignment
     void receive(const String &name, const String &value);
@@ -149,6 +150,8 @@ namespace stevesch
     };
     std::deque<ReceivePair> mReceivedQueue;
 
+    std::map<String, String> mPendingVarMap;
+    std::deque<String> mPendingVarOrder;
     String mDefaultPage;
 
     long mRestartTime;

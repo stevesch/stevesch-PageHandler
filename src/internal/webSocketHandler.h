@@ -57,7 +57,7 @@ private:
   std::deque<QueuedMessage> mBroadcastQueue;
   uint32_t mNextMessageId = 1;
 
-  static constexpr size_t kMaxQueuedMessages = 96;
+  static constexpr size_t kMaxQueuedMessages = 192;
   static constexpr uint8_t kMaxStalledFlushes = 6;
 
   void trimQueueToLimit();
