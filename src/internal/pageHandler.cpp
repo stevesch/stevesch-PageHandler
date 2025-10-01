@@ -71,7 +71,8 @@ namespace stevesch
     constexpr size_t kMaxEncodedMessageLen = 1600; // guard against AsyncWebSocket buffer exhaustion
     constexpr size_t kSnapshotChunkLen = 600;       // per-message chunk during snapshot send
     constexpr size_t kColorDataChunkBody = 320;
-    constexpr size_t kMaxPendingVars = 256;
+    constexpr size_t kMaxRawValueLength = 8192;
+    constexpr size_t kMaxLiteralQueueDepth = 32;
   }
 
   static uint32_t sColorDataSeq = 0;
@@ -152,17 +153,20 @@ namespace stevesch
 
   void PageHandler::processReceivedQueue()
   {
-    std::deque<ReceivePair> queue;
-    xSemaphoreTake(sReceiveQueueKey, portMAX_DELAY);
-    if (mReceivedQueue.size()) {
-      std::swap(queue, mReceivedQueue);
-    }
-    xSemaphoreGive(sReceiveQueueKey);
-
-    while (queue.size()) {
-      const ReceivePair& data = queue.front();
+    while (true) {
+      ReceivePair data;
+      bool hasItem = false;
+      xSemaphoreTake(sReceiveQueueKey, portMAX_DELAY);
+      if (!mReceivedQueue.empty()) {
+        data = std::move(mReceivedQueue.front());
+        mReceivedQueue.pop_front();
+        hasItem = true;
+      }
+      xSemaphoreGive(sReceiveQueueKey);
+      if (!hasItem) {
+        break;
+      }
       receive(data.name, data.value);
-      queue.pop_front();
     }
   }
 
@@ -196,8 +200,13 @@ namespace stevesch
     if (value != entry.lastSentValue)
     {
       entry.lastSentValue = value;
-      // Serial.printf("queueNamedValue %s=%s\n", name.c_str(), value.c_str());
-      queueNamedValue(name.c_str(), value.c_str());
+      if (!entry.dirty) {
+        entry.dirty = true;
+        if (!entry.enqueued) {
+          entry.enqueued = true;
+          mDirtyVarOrder.push_back(String(name));
+        }
+      }
     }
     return true;
   }
@@ -255,7 +264,13 @@ namespace stevesch
       if (value != entry.lastSentValue)
       {
         entry.lastSentValue = value;
-        queueNamedValue(name.c_str(), value.c_str());
+        if (!entry.dirty) {
+          entry.dirty = true;
+          if (!entry.enqueued) {
+            entry.enqueued = true;
+            mDirtyVarOrder.push_back(String(name));
+          }
+        }
         if (--numBeforeYield <= 0) {
           yield();
           numBeforeYield = kYieldPer;
@@ -294,7 +309,13 @@ namespace stevesch
       if (value != entry.lastSentValue)
       {
         entry.lastSentValue = value;
-        queueNamedValue(name.c_str(), value.c_str());
+        if (!entry.dirty) {
+          entry.dirty = true;
+          if (!entry.enqueued) {
+            entry.enqueued = true;
+            mDirtyVarOrder.push_back(String(name));
+          }
+        }
         --numToSend;
       }
 
@@ -600,13 +621,25 @@ namespace stevesch
   //   }
   // }
 
+  static std::vector<char> sBase64Scratch;
+
+  static char* acquireBase64Buffer(size_t lenEncoded)
+  {
+    if (sBase64Scratch.size() < (lenEncoded + 1))
+    {
+      Serial.printf("### acquireBase64Buffer resizing to %u bytes\n", (unsigned)(lenEncoded + 1));
+      sBase64Scratch.resize(lenEncoded + 1);
+    }
+    return sBase64Scratch.data();
+  }
+
   static void encodeStringDynamic(String& msgBlockOut, const char* str, size_t len, size_t lenEncoded)
   {
-    char *strBase64 = new char[lenEncoded + 1];
+    char *strBase64 = acquireBase64Buffer(lenEncoded);
     unsigned char* p0 = (unsigned char*)(const_cast<char*>(str));
     encode_base64(p0, len, (unsigned char*)strBase64);
+    strBase64[lenEncoded] = '\0';
     msgBlockOut += strBase64;
-    delete[] strBase64;
   }
 
   static void encodeStringStack(String& msgBlockOut, const char* str, size_t len, size_t lenEncoded)
@@ -729,27 +762,57 @@ namespace stevesch
       return;
     }
 
-    String encoded;
-    appendNamedValue(encoded, name, value);
-    if (!encoded.length()) {
+    const size_t rawLen = strlen(value);
+    if (rawLen > kMaxRawValueLength) {
+      Serial.printf("### Dropping %s: raw len %u exceeds limit", name, (unsigned)rawLen);
       return;
     }
 
-    if (encoded.length() > kMaxEncodedMessageLen) {
-      Serial.printf("### Dropping message for %s: encoded len %u exceeds limit\n", name, (unsigned)encoded.length());
+    auto procIt = mProcessorRegistry.find(name);
+    if (procIt != mProcessorRegistry.end()) {
+      ProcRegistryEntry &entry = procIt->second;
+      String current = (entry.procFn)(name);
+      if (current == entry.lastSentValue && !entry.dirty) {
+        return;
+      }
+      entry.lastSentValue = current;
+      if (!entry.dirty) {
+        entry.dirty = true;
+        if (!entry.enqueued) {
+          entry.enqueued = true;
+          mDirtyVarOrder.push_back(String(name));
+        }
+      }
       return;
     }
 
+    const size_t lenName = strlen(name);
+    const size_t lenValue = rawLen;
+    const size_t lenNameEncoded = encode_base64_length(lenName);
+    const size_t lenValueEncoded = encode_base64_length(lenValue);
+    const size_t encodedLen = lenNameEncoded + lenValueEncoded + 1;
+    if (encodedLen > kMaxEncodedMessageLen) {
+      Serial.printf("### Dropping message for %s: encoded len %u exceeds limit\n", name, (unsigned)encodedLen);
+      return;
+    }
+
+    String valueStr(value);
+    bool updated = false;
     xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
-    auto it = mPendingVarMap.find(name);
-    if (it == mPendingVarMap.end()) {
-      mPendingVarOrder.push_back(String(name));
+    for (auto it = mLiteralSendQueue.rbegin(); it != mLiteralSendQueue.rend(); ++it) {
+      if (it->name == name) {
+        it->value = valueStr;
+        updated = true;
+        break;
+      }
     }
-    mPendingVarMap[name] = std::move(encoded);
-    while (mPendingVarOrder.size() > kMaxPendingVars) {
-      const String &oldest = mPendingVarOrder.front();
-      mPendingVarMap.erase(oldest);
-      mPendingVarOrder.pop_front();
+    if (!updated) {
+      if (mLiteralSendQueue.size() >= kMaxLiteralQueueDepth) {
+        const String droppedName = mLiteralSendQueue.front().name;
+        Serial.printf("### Dropping pending literal %s due to queue saturation\n", droppedName.c_str());
+        mLiteralSendQueue.pop_front();
+      }
+      mLiteralSendQueue.push_back(PendingLiteral{String(name), std::move(valueStr)});
     }
     xSemaphoreGive(sSendQueueKey);
   }
@@ -758,69 +821,101 @@ namespace stevesch
   unsigned int PageHandler::flushPendingVars()
   {
     if (!mSocketHandler.hasClients()) {
+      mDirtyVarOrder.clear();
+      for (auto &kv : mProcessorRegistry) {
+        kv.second.dirty = false;
+        kv.second.enqueued = false;
+      }
       xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
-      mPendingVarMap.clear();
-      mPendingVarOrder.clear();
+      mLiteralSendQueue.clear();
       xSemaphoreGive(sSendQueueKey);
       return 0;
     }
 
     unsigned int sent = 0;
-    std::vector<String> toSend;
+    String payload;
 
-    xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
-    while (!mPendingVarOrder.empty()) {
-      String payload;
-      payload.reserve(512);
-      bool appended = false;
-      auto itOrder = mPendingVarOrder.begin();
-      while (itOrder != mPendingVarOrder.end()) {
-        const String &varNameRef = *itOrder;
-        auto mapIt = mPendingVarMap.find(varNameRef);
-        if (mapIt == mPendingVarMap.end()) {
-          itOrder = mPendingVarOrder.erase(itOrder);
+    auto flushPayload = [&]() {
+      if (!payload.length()) {
+        return;
+      }
+      mSocketHandler.queueBroadcast(payload);
+      ++sent;
+      payload = String();
+    };
+
+    auto appendEncoded = [&](String &&encoded, const char *nameForLog) -> bool {
+      if (!encoded.length()) {
+        return false;
+      }
+      if (encoded.length() > kMaxEncodedMessageLen) {
+        Serial.printf("### Dropping message for %s: encoded len %u exceeds limit\n", nameForLog ? nameForLog : "<anon>", (unsigned)encoded.length());
+        return false;
+      }
+      const size_t extra = encoded.length() + (payload.length() ? 1 : 0);
+      if (payload.length() && (payload.length() + extra) > kMaxEncodedMessageLen) {
+        flushPayload();
+      }
+      if (payload.length()) {
+        payload += ';';
+      }
+      payload += encoded;
+      return true;
+    };
+
+    while (true) {
+      bool appendedAny = false;
+
+      while (!mDirtyVarOrder.empty()) {
+        String name = std::move(mDirtyVarOrder.front());
+        mDirtyVarOrder.pop_front();
+        auto procIt = mProcessorRegistry.find(name);
+        if (procIt == mProcessorRegistry.end()) {
           continue;
         }
-        const String &encoded = mapIt->second;
-        if (encoded.length() > kMaxEncodedMessageLen) {
-          Serial.printf("### Dropping message for %s: encoded len %u exceeds limit\n", varNameRef.c_str(), (unsigned)encoded.length());
-          mPendingVarMap.erase(mapIt);
-          itOrder = mPendingVarOrder.erase(itOrder);
+        ProcRegistryEntry &entry = procIt->second;
+        entry.enqueued = false;
+        if (!entry.dirty) {
           continue;
         }
-        const size_t extra = encoded.length() + (payload.length() ? 1 : 0);
-        if (payload.length() && (payload.length() + extra) > kMaxEncodedMessageLen) {
-          break;
+        entry.dirty = false;
+        const String &value = entry.lastSentValue;
+
+        String encoded;
+        appendNamedValue(encoded, name.c_str(), value.c_str());
+        if (appendEncoded(std::move(encoded), name.c_str())) {
+          appendedAny = true;
         }
-        if (payload.length()) {
-          payload += ';';
-        }
-        payload += encoded;
-        appended = true;
-        mPendingVarMap.erase(mapIt);
-        itOrder = mPendingVarOrder.erase(itOrder);
       }
 
-      if (!appended) {
+      PendingLiteral literal;
+      bool haveLiteral = false;
+      xSemaphoreTake(sSendQueueKey, portMAX_DELAY);
+      if (!mLiteralSendQueue.empty()) {
+        literal = std::move(mLiteralSendQueue.front());
+        mLiteralSendQueue.pop_front();
+        haveLiteral = true;
+      }
+      xSemaphoreGive(sSendQueueKey);
+
+      if (haveLiteral) {
+        String encoded;
+        appendNamedValue(encoded, literal.name.c_str(), literal.value.c_str());
+        if (appendEncoded(std::move(encoded), literal.name.c_str())) {
+          appendedAny = true;
+        }
+        continue;
+      }
+
+      if (!appendedAny) {
         break;
       }
-
-      if (payload.length()) {
-        toSend.emplace_back(std::move(payload));
-      }
     }
-    xSemaphoreGive(sSendQueueKey);
 
-    for (auto &msg : toSend) {
-      mSocketHandler.queueBroadcast(std::move(msg));
-      ++sent;
-    }
+    flushPayload();
 
     return sent;
   }
-
-
-
 
 
   void PageHandler::ensureHeartbeat()

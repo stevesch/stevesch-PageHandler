@@ -131,6 +131,8 @@ namespace stevesch
     {
       procFn_t procFn;
       String lastSentValue;
+      bool dirty = false;
+      bool enqueued = false;
     };
     std::map<String, ProcRegistryEntry> mProcessorRegistry;
 
@@ -150,8 +152,14 @@ namespace stevesch
     };
     std::deque<ReceivePair> mReceivedQueue;
 
-    std::map<String, String> mPendingVarMap;
-    std::deque<String> mPendingVarOrder;
+    struct PendingLiteral
+    {
+      String name;
+      String value;
+    };
+
+    std::deque<String> mDirtyVarOrder;
+    std::deque<PendingLiteral> mLiteralSendQueue;
     String mDefaultPage;
 
     long mRestartTime;

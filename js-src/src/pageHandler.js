@@ -30,10 +30,8 @@
   registerSubscription(HEARTBEAT_VAR);
   varSource.addEventListener(HEARTBEAT_VAR, () => {
     lastHeartbeatMs = Date.now();
-    quietIntervals = 0;
   }, false);
 
-  let quietIntervals = 0;
   window.varsBytes = 0;
   window.varsCount = 0;
 
@@ -205,7 +203,6 @@
 
     socket.onmessage = (event) => {
       // console.log('Received message:', event.data);
-      quietIntervals = 0;
       lastHeartbeatMs = Date.now();
       processVarsMessage(event.data);
       deliverQueued();
@@ -237,7 +234,6 @@
       return;
     }
     source.addEventListener(name, (e) => {
-      quietIntervals = 0;
       const value = e.data;
       elist.forEach((el) => {
         el.innerHTML = value;
@@ -748,7 +744,6 @@
         }
         console.log(`Adding watcher for ${name}`);
         varSource.addEventListener(name, (e) => {
-          quietIntervals = 0;
           // console.log("Watcher " + name + " = " + e.data);
           fn.call(item, e);
         }, false);
