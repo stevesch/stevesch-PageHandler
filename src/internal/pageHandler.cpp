@@ -199,6 +199,10 @@ namespace stevesch
     String value = (entry.procFn)(name);
     if (value != entry.lastSentValue)
     {
+      if (!mSocketHandler.hasSubscribers(name)) {
+        entry.lastSentValue = value;
+        return true;
+      }
       entry.lastSentValue = value;
       if (!entry.dirty) {
         entry.dirty = true;
@@ -263,6 +267,10 @@ namespace stevesch
       String value = (entry.procFn)(name);
       if (value != entry.lastSentValue)
       {
+        if (!mSocketHandler.hasSubscribers(name)) {
+          entry.lastSentValue = value;
+          continue;
+        }
         entry.lastSentValue = value;
         if (!entry.dirty) {
           entry.dirty = true;
@@ -308,6 +316,10 @@ namespace stevesch
       String value = (entry.procFn)(name);
       if (value != entry.lastSentValue)
       {
+        if (!mSocketHandler.hasSubscribers(name)) {
+          entry.lastSentValue = value;
+          continue;
+        }
         entry.lastSentValue = value;
         if (!entry.dirty) {
           entry.dirty = true;
@@ -711,6 +723,10 @@ namespace stevesch
       return;
     }
 
+    if (!mSocketHandler.hasSubscribers("COLORDATA")) {
+      return;
+    }
+
     ++sColorDataSeq;
     const uint32_t seq = sColorDataSeq;
     const size_t chunkBody = kColorDataChunkBody;
@@ -759,6 +775,10 @@ namespace stevesch
 
     if (strcmp(name, "COLORDATA") == 0) {
       queueColorDataChunks(value);
+      return;
+    }
+
+    if (!mSocketHandler.hasSubscribers(name)) {
       return;
     }
 
@@ -832,6 +852,16 @@ namespace stevesch
       return 0;
     }
 
+    if (mSocketHandler.queueSaturated(4)) {
+      static unsigned long sLastBackpressureLog = 0;
+      const unsigned long now = millis();
+      if ((now - sLastBackpressureLog) > 2000) {
+        Serial.println("### WebSocket backpressure: deferring broadcasts");
+        sLastBackpressureLog = now;
+      }
+      return 0;
+    }
+
     unsigned int sent = 0;
     String payload;
 
@@ -881,6 +911,17 @@ namespace stevesch
         entry.dirty = false;
         const String &value = entry.lastSentValue;
 
+        if (!mSocketHandler.hasSubscribers(name)) {
+          continue;
+        }
+
+        if (name == "COLORDATA") {
+          flushPayload();
+          queueColorDataChunks(value.c_str());
+          appendedAny = true;
+          continue;
+        }
+
         String encoded;
         appendNamedValue(encoded, name.c_str(), value.c_str());
         if (appendEncoded(std::move(encoded), name.c_str())) {
@@ -899,6 +940,9 @@ namespace stevesch
       xSemaphoreGive(sSendQueueKey);
 
       if (haveLiteral) {
+        if (!mSocketHandler.hasSubscribers(literal.name)) {
+          continue;
+        }
         String encoded;
         appendNamedValue(encoded, literal.name.c_str(), literal.value.c_str());
         if (appendEncoded(std::move(encoded), literal.name.c_str())) {

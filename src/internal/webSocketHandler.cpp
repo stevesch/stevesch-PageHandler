@@ -82,11 +82,44 @@ void WebSocketHandler::queueBroadcast(String&& payload)
     return;
   }
 
+  if (mBroadcastQueue.size() >= kMaxQueuedMessages) {
+    static unsigned long sLastLogMs = 0;
+    const unsigned long now = millis();
+    if ((now - sLastLogMs) > 5000) {
+      Serial.println("### Broadcast queue saturated; shedding backlog");
+      sLastLogMs = now;
+    }
+
+    mBroadcastQueue.clear();
+    for (auto &entry : clients) {
+      entry.second.lastSentId = mNextMessageId ? (mNextMessageId - 1) : 0;
+    }
+  }
+
   QueuedMessage message;
   message.id = mNextMessageId++;
   message.payload = std::move(payload);
   mBroadcastQueue.push_back(std::move(message));
   trimQueueToLimit();
+}
+
+size_t WebSocketHandler::queuedMessages() const
+{
+  return mBroadcastQueue.size();
+}
+
+size_t WebSocketHandler::queueLimit() const
+{
+  return kMaxQueuedMessages;
+}
+
+bool WebSocketHandler::queueSaturated(size_t reserve) const
+{
+  if (reserve > kMaxQueuedMessages) {
+    reserve = kMaxQueuedMessages;
+  }
+  const size_t limit = kMaxQueuedMessages - reserve;
+  return mBroadcastQueue.size() >= limit;
 }
 
 bool WebSocketHandler::sendDirect(AsyncWebSocketClient *client, const String &payload)

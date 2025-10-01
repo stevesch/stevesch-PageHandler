@@ -27,6 +27,10 @@ public:
   void clearWebSocket();
   void closeAll(); // close all clients, keep handler instance
 
+  size_t queuedMessages() const;
+  size_t queueLimit() const;
+  bool queueSaturated(size_t reserve = 0) const;
+
   bool sendDirect(AsyncWebSocketClient *client, const String &payload);
   bool hasSubscribers(const String& name) const;
 
